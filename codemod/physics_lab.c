@@ -27,7 +27,7 @@
 #include "modloader.h"
 
 #define MOD "physics_lab"
-#define VERSION "0.6.0"
+#define VERSION "0.6.0-beta.1"
 #define STRIDE 0x1A0
 #define MAXW 24
 #define KNOWN_OFF 0xF80              // {data, count, capacity}

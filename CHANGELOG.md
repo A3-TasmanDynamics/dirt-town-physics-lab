@@ -1,6 +1,6 @@
 # Physics Lab: changelog
 
-## 0.6.0 (not released yet)
+## 0.6.0-beta.1 (23 December 2026): first beta
 
 For Dirt Town 0.2.0 build 8bc760ee0dcf (the public update of 21 December 2026). One file, `XInput1_4.dll`, next to `dirttown.exe`: no Mod Loader needed.
 

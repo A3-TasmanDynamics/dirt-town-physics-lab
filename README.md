@@ -2,7 +2,9 @@
 
 Physics Lab shows the real physics of whatever you drive, read from the game itself. That covers the game's own machines and mods alike. It's made for tuning vehicle mods. It needs no Mod Loader: it's a single file, `XInput1_4.dll`, that goes next to the game.
 
-**Works on:** Dirt Town 0.2.0, build 8bc760ee0dcf, only. **There is no download yet:** the first release comes once the diff lock is reliable. Until then, build it from source (below).
+**Works on:** Dirt Town 0.2.0, build 8bc760ee0dcf, only.
+
+**Download:** version 0.6.0-beta.1, on the [releases page](https://github.com/A3-TasmanDynamics/dirt-town-physics-lab/releases). It's a beta: see "Not reliable yet" below.
 
 ## What it does
 
@@ -12,7 +14,7 @@ Physics Lab shows the real physics of whatever you drive, read from the game its
   - Speed, g-forces, slip angles, tractive force and power at the wheels.
   - The Bodies page (each physics body's mass and centre of mass) shows "-" on this game build for now: Physics Lab doesn't find them there yet.
 - **Tare** (Home). Stand still on level ground and press it, and loads and travel count from there. If you haven't, it tares itself after 6 seconds standing still.
-- **Record** (End). Starts and stops a CSV at 20 samples a second, in `physics_lab_telemetry` next to the game.
+- **Record** (End). Starts and stops a CSV at 20 samples a second, in `physics_lab_telemetry` next to the game. Not tried in game yet on this build.
 - **Diff lock**, for vehicle mods. If a truck's item has a `[[control]]` named `diff_lock` (a toggle with a key) and a `[[road_drive]]` with `differential_ratio` and `limited_slip`, that key locks the drive: Physics Lab sets its `limited_slip` to 1.05 and back. A slip at the top of the screen says when it switches. The Volvo FMX's K switch uses it.
   - **Not reliable yet:** Physics Lab doesn't always find the truck's drive setting. When it doesn't, the key locks nothing, and the panel and `physics_lab.log` say so.
 

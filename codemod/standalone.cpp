@@ -32,7 +32,7 @@
 
 #include "paper.h"
 
-#define HOST_VERSION "0.6.0"
+#define HOST_VERSION "0.6.0-beta.1"
 #define GAME_ID "8bc760ee0dcf"
 
 // ---- the game's code and data, build 8bc760ee0dcf (offsets from dirttown.exe's base)

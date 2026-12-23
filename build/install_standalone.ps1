@@ -59,6 +59,6 @@ if ($Remove) {
 if (-not (Test-Path -LiteralPath $src)) { throw "no $src : run codemod\build_standalone.ps1 first" }
 Copy-Item -LiteralPath $src -Destination $dll -Force
 if ((Get-FileHash -LiteralPath $src).Hash -ne (Get-FileHash -LiteralPath $dll).Hash) { throw 'the copy in the game folder differs from out\standalone' }
-Write-Host 'Physics Lab 0.6.0 installed (diff lock: the key of the diff_lock switch of the truck you drive).' -ForegroundColor Green
+Write-Host 'Physics Lab installed (diff lock: the key of the diff_lock switch of the truck you drive).' -ForegroundColor Green
 Show-State
 Write-Host 'At the next start physics_lab.log beside the game says: frame hooked ...; get in a machine and press Insert to show the panel (again: next page, then hidden).'
