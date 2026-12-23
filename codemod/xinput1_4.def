@@ -1,0 +1,17 @@
+; The exports of Windows' XInput1_4.dll, at its own ordinals, each passed on to the system's copy (standalone.cpp).
+; 100 XInputGetStateEx and 108 XInputGetCapabilitiesEx are the unnamed ones the game's SDL asks for by number.
+LIBRARY XInput1_4
+EXPORTS
+    XInputGetState @2
+    XInputSetState @3
+    XInputGetCapabilities @4
+    XInputEnable @5
+    XInputGetBatteryInformation @7
+    XInputGetKeystroke @8
+    XInputGetAudioDeviceIds @10
+    PlXInputGetStateEx @100 NONAME
+    PlXInputWaitForGuideButton @101 NONAME
+    PlXInputCancelGuideButtonWait @102 NONAME
+    PlXInputPowerOffController @103 NONAME
+    PlXInputGetBaseBusInformation @104 NONAME
+    PlXInputGetCapabilitiesEx @108 NONAME
