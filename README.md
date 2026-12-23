@@ -4,7 +4,7 @@ Physics Lab shows the real physics of whatever you drive, read from the game its
 
 **Works on:** Dirt Town 0.2.0, build 8bc760ee0dcf, only.
 
-**Download:** version 0.6.0-beta.1, on the [releases page](https://github.com/A3-TasmanDynamics/dirt-town-physics-lab/releases). It's a beta: see "Not reliable yet" below.
+**Download:** version 0.6.0-beta.2, on the [releases page](https://github.com/A3-TasmanDynamics/dirt-town-physics-lab/releases). It's a beta.
 
 ## What it does
 
@@ -14,11 +14,14 @@ Physics Lab shows the real physics of whatever you drive, read from the game its
   - Speed, g-forces, slip angles, tractive force and power at the wheels.
   - The Bodies page (each physics body's mass and centre of mass) shows "-" on this game build for now: Physics Lab doesn't find them there yet.
 - **Tare** (Home). Stand still on level ground and press it, and loads and travel count from there. If you haven't, it tares itself after 6 seconds standing still.
-- **Record** (End). Starts and stops a CSV at 20 samples a second, in `physics_lab_telemetry` next to the game. Not tried in game yet on this build.
-- **Diff lock**, for vehicle mods. If a truck's item has a `[[control]]` named `diff_lock` (a toggle with a key) and a `[[road_drive]]` with `differential_ratio` and `limited_slip`, that key locks the drive: Physics Lab sets its `limited_slip` to 1.05 and back. A slip at the top of the screen says when it switches. The Volvo FMX's K switch uses it.
-  - **Not reliable yet:** Physics Lab doesn't always find the truck's drive setting. When it doesn't, the key locks nothing, and the panel and `physics_lab.log` say so.
+- **Record** (End). Starts and stops a CSV at 20 samples a second, in `physics_lab_telemetry` next to the game.
+- **Diff lock**, for vehicle mods. If a truck's item has a `[[control]]` named `diff_lock` (a toggle with a key) and a `[[road_drive]]`, that key locks its rear drive wheels together, the way a tandem-drive truck's diff locks do. The Volvo FMX's K switch uses it.
+  - **Going in:** be at 40 km/h or less, with no wheels spinning, and ease off the throttle. Until then it waits, and a slip at the top of the screen says what for.
+  - **Locked:** the rear drive wheels all turn at the same speed, so none can spin on its own. The truck pushes wide in turns. The game always turns a truck's driven axles together, lock or not; what the lock adds is joining left to right on the rear axles. On a 6x6 the front diff stays open, so it still steers.
+  - **Coming out:** press the key again. It stays in while the driveline is wound up: roll straight and ease off to let it out. Over 40 km/h it drops out by itself, and goes back in under 35 if the switch is still on.
+  - It adds no grip. If every driven wheel is short of grip, they all spin together.
 
-Physics Lab only reads the game's memory, apart from two things. It changes one call in the game's code, so that it can draw its panel. And it writes the drive's `limited_slip` when a truck's diff lock key is pressed.
+Physics Lab changes two calls in the game's code: one so that it can draw its panel, one for the diff lock. While a diff lock is in, it also sets the speed and drive torque of the driven wheels of the truck you're in. Otherwise it only reads the game's memory.
 
 ## Install
 
@@ -57,7 +60,7 @@ Close the game and delete `XInput1_4.dll` from the game folder. `physics_lab.ini
 
 - **No panel:** look at `physics_lab.log` next to the game. `frame hooked` means it's running. Anything else says why it's off.
 - **"No wheels or physics bodies found on this machine":** it didn't find this machine's wheels. Please report it with your `physics_lab.log` and the machine's name.
-- **Antivirus:** some antivirus programs flag DLLs like this one. It's unsigned, has a Windows file name and changes one call in the game. Check your download against `SHA256SUMS.txt` on the release page.
+- **Antivirus:** some antivirus programs flag DLLs like this one. It's unsigned, has a Windows file name and changes two calls in the game. Check your download against `SHA256SUMS.txt` on the release page.
 
 ## Building from source
 

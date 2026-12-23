@@ -13,6 +13,9 @@
 //  - the machine you drive: the site's machine list at site + 0x15760, {data, count, capacity}, empty
 //    slots 0, and the number of the one you drive at site + 0x15B5C (offsets from the
 //    code, the list's shape read live 2026-12-21: build\re8\live_frame.py).
+//  - the diff lock: the step of a mod's machine (rva 0x211F60, once a physics step) works its drive and then moves its
+//    wheels with one call; that call goes through WheelsHook, which lets PhysLabWheels (physics_lab.c) join the wheels
+//    of the truck you drive before and after it.
 //  - its keys and settings: physics_lab.ini beside this DLL; the log: physics_lab.log beside it.
 // Every address is checked against the bytes the game has there before anything is changed: on another build (or in
 // another program) nothing is patched and the DLL only passes XInput on. The log says which.
@@ -32,12 +35,14 @@
 
 #include "paper.h"
 
-#define HOST_VERSION "0.6.0-beta.1"
+#define HOST_VERSION "0.6.0-beta.2"
 #define GAME_ID "8bc760ee0dcf"
 
 // ---- the game's code and data, build 8bc760ee0dcf (offsets from dirttown.exe's base)
 #define RVA_FRAME_CALL 0x974459u        // call ImGui::NewFrame in the site's main loop (r14 = the site)
 #define RVA_NEWFRAME 0x1884ED0u
+#define RVA_WHEELS_CALL 0x212F18u       // call (step the wheels) in the step of a mod's machine (rcx = the machine)
+#define RVA_WHEELS 0x3EDB50u
 #define RVA_SET_NEXT_SIZE 0x1843E90u    // ImGui::SetNextWindowSize: mov rax, [GImGui]
 #define RVA_CREATE_CTX 0x18960CEu       // in ImGui::CreateContext: mov rdx, [alloc user]; ...; call [alloc fn]
 #define RVA_GIMGUI 0x22BA728u
@@ -60,6 +65,8 @@ static_assert(offsetof(ImGuiContext, NextWindowData) + offsetof(ImGuiNextWindowD
 static_assert(offsetof(ImGuiContext, NextWindowData) + offsetof(ImGuiNextWindowData, SizeVal) == 0x207C, "ImGui layout");
 
 extern "C" void PhysLabStart(const MLApi* api);   // physics_lab.c
+extern "C" void PhysLabWheels(uintptr_t machine, int after);
+extern "C" int PhysLabWheelsHooked = 0;
 
 static uint8_t* g_base;                 // dirttown.exe in memory
 static char g_dir[MAX_PATH];            // this DLL's folder (the game's folder)
@@ -252,6 +259,14 @@ static uintptr_t ApiControlled(uintptr_t site) {
     return At(data + (uint64_t)seat * 8, &m) ? m : 0;
 }
 
+extern "C" int PhysLabOnSite(uintptr_t site, uintptr_t m) {     // physics_lab.c: is the machine still in the site's list
+    uintptr_t data = 0, count = 0, q = 0;
+    if (!m || !site || !At(site + SITE_MACHINES, &data) || !At(site + SITE_MACHINES + 8, &count) || !data || count > 4096)
+        return 0;
+    for (uint64_t i = 0; i < count; i++)
+        if (At(data + i * 8, &q) && q == m) return 1;
+    return 0;
+}
 static int ApiMachineName(uintptr_t m, char* out, int n) {      // the name the loader reads: {text, length} at +8
     if (!out || n <= 0) return 0;
     out[0] = 0;
@@ -472,6 +487,14 @@ static void GameFrame(uintptr_t site) {
     }
 }
 
+// in place of the game's step of a machine's wheels: it, with the diff lock before and after
+static void (*g_wheels)(uintptr_t machine, uintptr_t site);
+extern "C" void WheelsHook(uintptr_t machine, uintptr_t site) {
+    PhysLabWheels(machine, 0);
+    g_wheels(machine, site);
+    PhysLabWheels(machine, 1);
+}
+
 // the game's call of NewFrame comes here (from the stub, rcx = the site): the game's NewFrame, then ours
 extern "C" void FrameHook(uintptr_t site) {
     g_newframe();
@@ -537,6 +560,26 @@ static const char* CheckGame() {
     return nullptr;
 }
 
+// the 5-byte call at rva `at` to `stub`; false (and nothing changed) if it cannot be
+static bool Redirect(uint32_t rva, const uint8_t* stub, const char* what) {
+    uint8_t* at = g_base + rva;
+    int64_t rel = (int64_t)(stub - (at + 5));
+    if (rel != (int32_t)rel) {
+        Log("%s: the jump stub is out of reach", what);
+        return false;
+    }
+    DWORD old;
+    if (!VirtualProtect(at, 5, PAGE_EXECUTE_READWRITE, &old)) {
+        Log("%s: cannot write the game's code (0x%lX)", what, GetLastError());
+        return false;
+    }
+    int32_t r32 = (int32_t)rel;
+    memcpy(at + 1, &r32, 4);
+    VirtualProtect(at, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, 5);
+    return true;
+}
+
 static bool Hook() {
     uint8_t* stub = (uint8_t*)AllocNear(g_base);
     if (!stub) {
@@ -549,24 +592,22 @@ static bool Hook() {
     void* fn = (void*)&FrameHook;
     memcpy(code + 5, &fn, 8);
     memcpy(stub, code, sizeof code);
+    // mov rax, WheelsHook ; jmp rax   (the machine in rcx and the site in rdx, as the game's own step of the wheels)
+    uint8_t wheels[] = {0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0};
+    void* wh = (void*)&WheelsHook;
+    memcpy(wheels + 2, &wh, 8);
+    memcpy(stub + 0x40, wheels, sizeof wheels);
     DWORD old;
     VirtualProtect(stub, 0x1000, PAGE_EXECUTE_READ, &old);
     FlushInstructionCache(GetCurrentProcess(), stub, 0x1000);
     g_newframe = (void (*)(void))(g_base + RVA_NEWFRAME);
-    uint8_t* at = g_base + RVA_FRAME_CALL;
-    int64_t rel = (int64_t)(stub - (at + 5));
-    if (rel != (int32_t)rel) {
-        Log("the jump stub is out of reach: off");
-        return false;
-    }
-    if (!VirtualProtect(at, 5, PAGE_EXECUTE_READWRITE, &old)) {
-        Log("cannot write the game's code (0x%lX): off", GetLastError());
-        return false;
-    }
-    int32_t r32 = (int32_t)rel;
-    memcpy(at + 1, &r32, 4);
-    VirtualProtect(at, 5, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), at, 5);
+    g_wheels = (void (*)(uintptr_t, uintptr_t))(g_base + RVA_WHEELS);
+    if (!Redirect(RVA_FRAME_CALL, stub, "the panel")) return false;
+    // mov rcx, rbx ; mov rdx, rsi ; call: the machine and the site handed on. Without it the panel works, the lock not.
+    if (BytesAre(RVA_WHEELS_CALL - 6, "4889d94889f2e8") && CallIs(RVA_WHEELS_CALL, RVA_WHEELS))
+        PhysLabWheelsHooked = Redirect(RVA_WHEELS_CALL, stub + 0x40, "the diff lock");
+    else
+        Log("the diff lock: the step of the wheels is not as this build has it (another mod changed it?), no diff lock");
     return true;
 }
 
@@ -590,8 +631,8 @@ static void Start() {
     if (!Hook()) return;
     g_on = true;
     PhysLabStart(&g_api);
-    Log("frame hooked (the site's NewFrame call); panel keys: %s show / next page / hide, %s tare, %s record; settings in "
-        "physics_lab.ini", g_keys[0].text, g_keys[1].text, g_keys[2].text);
+    Log("frame hooked (the site's NewFrame call)%s; panel keys: %s show / next page / hide, %s tare, %s record; settings in "
+        "physics_lab.ini", PhysLabWheelsHooked ? ", wheels' step joined" : "", g_keys[0].text, g_keys[1].text, g_keys[2].text);
 }
 
 // ------------------------------------------------------------------------------------------- XInput, passed on

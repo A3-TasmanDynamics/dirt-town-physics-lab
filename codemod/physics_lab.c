@@ -9,6 +9,7 @@
 //   +0x80 float suspension_min       +0x84 suspension_max
 //   +0x88 float wheel inertia plus the driveline it is geared to (kg m^2)
 //   +0x8C float brake torque of this wheel (Nm)   +0x90 max steer angle (rad)
+//   +0x98 int   the track it carries (-1: a tyre)   +0xA0 int   its drive shaft: the first of the wheels on it (-1: none)
 //   +0xAC float drive torque on this wheel now (Nm)   +0xB0 brake applied (0..1)
 //   +0xB4 float steer angle (rad, + = left)   +0xB8 spin (rad/s, + = rolling forward)   +0xBC turned angle (rad)
 //   +0xC0 float suspension length (m)   +0xC4 its rate (m/s)   +0xCC suspension force (N)
@@ -25,14 +26,16 @@
 #include <string.h>
 #include <math.h>
 #include "modloader.h"
+#include "difflock.h"
 
 #define MOD "physics_lab"
-#define VERSION "0.6.0-beta.1"
+#define VERSION "0.6.0-beta.2"
 #define STRIDE 0x1A0
 #define MAXW 24
 #define KNOWN_OFF 0xF80              // {data, count, capacity}
 #define SCAN_BYTES 0x4000            // how much of a machine is looked through
-#define SPEC_SCAN 0x800              // how far into a table it points at the drive's figures are looked for
+#define RADII_OFF 0x158              // machine -> each wheel's radius (floats)
+#define SLIPV_OFF 0x2F0              // machine -> each wheel's slip in the last step, spin x radius - ground speed (m/s)
 
 static const MLApi* ml;
 void LabInit(const MLApi* api);                                   // lab.cpp
@@ -125,9 +128,11 @@ static uintptr_t ResolveMachine(uintptr_t c, int* off) {
 
 static uintptr_t g_controlled;       // what Controlled() gave last
 static void DiffTick(uintptr_t m, int off, const char* name);   // below: the diff lock
+static void Forget(uintptr_t site);
 
 static void OnTick(uintptr_t site) {
     uintptr_t c = ml->Controlled(site);
+    Forget(site);
     if (c != g_controlled) {
         g_controlled = c;
         g_off = -1;
@@ -166,74 +171,33 @@ static void OnTick(uintptr_t site) {
 }
 
 // ---- the diff lock
-static int SafeWrite(uintptr_t dst, const void* src, size_t n) {
-    if (dst < 0x10000) return 0;
-    __try {
-        memcpy((void*)dst, src, n);
-        return 1;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return 0;
-    }
-}
-
-static int Near(float a, float b) { return fabsf(a - b) <= 1e-4f * fmaxf(1.0f, fabsf(b)); }
-
-// The pair (ratio, slip or locked) at table + off.
-static int PairAt(uintptr_t t, int off, float ratio, float slip, float locked) {
-    float v[2];
-    if (!SafeCopy(v, t + off, sizeof v)) return 0;
-    return Near(v[0], ratio) && (Near(v[1], slip) || Near(v[1], locked));
-}
-
-// Where the machine's drive reads its limited_slip: in a table the machine points at, right after differential_ratio.
-static uintptr_t FindSlip(uintptr_t m, float ratio, float slip, float locked, int* where) {
-    static uintptr_t q[SCAN_BYTES / 8];
-    static unsigned char tb[SPEC_SCAN];
-    if (!SafeCopy(q, m, sizeof q)) return 0;
-    for (int i = 0; i < SCAN_BYTES / 8; i++) {
-        uintptr_t p = q[i];
-        if (p < 0x10000 || (p & 7) || p > 0x7FFFFFFFFFFFull) continue;
-        if (!SafeCopy(tb, p, sizeof tb)) continue;
-        for (int o = 0; o + 8 <= SPEC_SCAN; o += 4) {
-            float v[2];
-            memcpy(v, tb + o, sizeof v);
-            if (Near(v[0], ratio) && (Near(v[1], slip) || Near(v[1], locked))) {
-                *where = i * 8;
-                return p + o + 4;
-            }
-        }
-    }
-    return 0;
-}
-
 // Physics Lab works the switch itself, from the item of the machine you drive.
 // The machine you drive is named "delivered_<item id>" (or "..._<n>" for a second one): its item's file, <id>.toml in a
 // mod folder of the game's profile (%APPDATA%\Dirt Town\<profile>\mods\*), the Steam Workshop's (workshop\content\
 // 5275590\*, beside the game's folder) or the game's own mods folder, is read once. An item with a [[control]] named
-// diff_lock, a toggle, and a [[road_drive]] with differential_ratio and limited_slip gets the lock: the drive table is
-// found by that pair (FindSlip), and each press of the control's key (or the ini's "diff lock" key)
-// swaps the drive's limited_slip between the item's own and LOCKED_SLIP. The game flips the item's own toggle on the
-// same press, so the item's step script can show it. The state is kept for each machine while the game runs and put
-// back each time you get in; a step script that lets the toggle go when it starts (the Volvo FMX's) keeps the two in
-// step over a load, when both start off.
+// diff_lock, a toggle, and a [[road_drive]] gets the lock: each press of the control's key (or the ini's "diff lock"
+// key) switches it. The game flips the item's own toggle on the same press, so the item's step script can show it. The
+// switch is kept for each machine while the game runs and put back each time you get in; a step script that lets the
+// toggle go when it starts (the Volvo FMX's) keeps the two in step over a load, when both start off.
+//
+// The lock is Physics Lab's own (difflock.h): the game's road drive has only its limited_slip, which moves torque to the
+// slower wheel and joins nothing. The game steps a machine's wheels in one call each physics step, after its drive has
+// set their torque; standalone.cpp calls PhysLabWheels before and after it, which sets the spin and the torque of
+// the driven wheels of the machine you drive as joined shafts would. Nothing else of the game is written, and no other
+// machine's wheels.
 void PhysLabItemKey(const char* key);   // standalone.cpp: the key the "diff lock" setting "item" stands for
-#define LOCKED_SLIP 1.05f
-#define MAXPAIR 3
+extern int PhysLabWheelsHooked;         // standalone.cpp: the wheels' step comes through PhysLabWheels
 typedef struct {
     char id[80];
-    int has;                         // a diff_lock toggle and a road drive with both figures
-    int npair;
-    float ratio[MAXPAIR], slip[MAXPAIR];  // one pair a file found (the profile's copy and the Workshop's may differ)
+    int has;                         // a diff_lock toggle and a road drive
     char key[24];
 } ItemSpec;
 static ItemSpec s_cache[32];
 static int s_ncache;
 static uintptr_t s_m = (uintptr_t)-1; // the machine looked after
-static const ItemSpec* s_spec;       // its item, when the lock is ready
-static uintptr_t s_addr;             // its drive's limited_slip
-static float s_ratio, s_slip;        // the pair found there
-static int s_on;
-static struct { uintptr_t m; int on; } s_mem[32];
+static const ItemSpec* s_spec;       // its item, when it has a lock
+static int s_on;                     // the switch
+static struct { uintptr_t m; int on; char name[64]; } s_mem[32];
 static int s_nmem;
 static SRWLOCK s_ui_lock = SRWLOCK_INIT;
 static char s_toast[160], s_state[160];
@@ -300,18 +264,17 @@ static int KeyValue(const char* line, char* key, int kn, char* val, int vn) {
     return 1;
 }
 
-// The figures the lock needs from an item file: 1 when it has them all.
-static int ParseItem(const char* path, float* ratio, float* slip, char* key, int keyn) {
+// 1 when the item file has a diff_lock toggle (its key goes to key) and a road drive.
+static int ParseItem(const char* path, char* key, int keyn) {
     FILE* f = fopen(path, "rb");
     if (!f) return 0;
     static char buf[1 << 19];
     size_t n = fread(buf, 1, sizeof buf - 1, f);
     fclose(f);
     buf[n] = 0;
-    enum { OTHER, DRIVE, CONTROL } sec = OTHER;
+    enum { OTHER, CONTROL } sec = OTHER;
     int drives = 0, found_ctl = 0;
     char cname[40] = "", ckind[16] = "", ckey[24] = "";
-    float r = 0, sl = 0;
     key[0] = 0;
     for (char* line = buf; line && *line;) {
         char* next = strchr(line, '\n');
@@ -324,7 +287,8 @@ static int ParseItem(const char* path, float* ratio, float* slip, char* key, int
             }
             cname[0] = ckind[0] = ckey[0] = 0;
             if (!strncmp(line, "[[road_drive]]", 14)) {
-                sec = drives++ ? OTHER : DRIVE;
+                drives++;
+                sec = OTHER;
             } else if (!strncmp(line, "[[control]]", 11)) {
                 sec = CONTROL;
             } else {
@@ -333,11 +297,9 @@ static int ParseItem(const char* path, float* ratio, float* slip, char* key, int
         } else if (sec != OTHER) {
             char k[40], v[64];
             if (KeyValue(line, k, sizeof k, v, sizeof v)) {
-                if (sec == DRIVE && !strcmp(k, "differential_ratio")) r = (float)atof(v);
-                else if (sec == DRIVE && !strcmp(k, "limited_slip")) sl = (float)atof(v);
-                else if (sec == CONTROL && !strcmp(k, "name")) snprintf(cname, sizeof cname, "%s", v);
-                else if (sec == CONTROL && !strcmp(k, "kind")) snprintf(ckind, sizeof ckind, "%s", v);
-                else if (sec == CONTROL && !strcmp(k, "key")) snprintf(ckey, sizeof ckey, "%s", v);
+                if (!strcmp(k, "name")) snprintf(cname, sizeof cname, "%s", v);
+                else if (!strcmp(k, "kind")) snprintf(ckind, sizeof ckind, "%s", v);
+                else if (!strcmp(k, "key")) snprintf(ckey, sizeof ckey, "%s", v);
             }
         }
         line = next;
@@ -346,9 +308,7 @@ static int ParseItem(const char* path, float* ratio, float* slip, char* key, int
         found_ctl = 1;
         snprintf(key, (size_t)keyn, "%s", ckey);
     }
-    *ratio = r;
-    *slip = sl;
-    return found_ctl && r > 0 && sl >= 1.0f && sl <= 10.0f;
+    return found_ctl && drives;
 }
 
 // <id>.toml in each folder under root (root\*\<id>.toml), read into the spec. The first one found is named in `first`
@@ -365,21 +325,11 @@ static void ScanFolders(const char* root, const char* label, const char* id, Ite
         char path[MAX_PATH];
         snprintf(path, sizeof path, "%s\\%s\\%s.toml", root, fd.cFileName, id);
         if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) continue;
-        float r, sl;
         char key[24];
-        if (!ParseItem(path, &r, &sl, key, sizeof key)) continue;
-        if (!sp->has) {
-            sp->has = 1;
-            snprintf(sp->key, sizeof sp->key, "%s", key);
-            snprintf(first, fn, "%s\\%s\\%s.toml", label, fd.cFileName, id);
-        }
-        int dup = 0;
-        for (int i = 0; i < sp->npair; i++) dup |= Near(sp->ratio[i], r) && Near(sp->slip[i], sl);
-        if (!dup && sp->npair < MAXPAIR) {
-            sp->ratio[sp->npair] = r;
-            sp->slip[sp->npair] = sl;
-            sp->npair++;
-        }
+        if (sp->has || !ParseItem(path, key, sizeof key)) continue;
+        sp->has = 1;
+        snprintf(sp->key, sizeof sp->key, "%s", key);
+        snprintf(first, fn, "%s\\%s\\%s.toml", label, fd.cFileName, id);
     } while (FindNextFileA(h, &fd));
     FindClose(h);
 }
@@ -433,19 +383,28 @@ static const ItemSpec* ItemFor(const char* name) {
     char first[MAX_PATH] = "";
     for (int i = 0; i < nid && !sp.has; i++) LookUp(ids[i], &sp, first, sizeof first);
     if (sp.has)
-        ml->Log(MOD, "%s: diff_lock toggle on %s, differential_ratio %.3g, limited_slip %.3g (%s%s)", name,
-                sp.key[0] ? sp.key : "no key", sp.ratio[0], sp.slip[0], first, sp.npair > 1 ? ", and other copies" : "");
+        ml->Log(MOD, "%s: diff_lock toggle on %s (%s)", name, sp.key[0] ? sp.key : "no key", first);
     ItemSpec* slot = &s_cache[s_ncache < 32 ? s_ncache++ : (int)(GetTickCount64() % 32)];
     *slot = sp;
     return slot;
 }
 
+// A machine that has left the site takes its state with it: the game gives its memory to the next one delivered, which
+// would else start with the lock of the one before (seen 2026-12-23: a 6x4 removed, an 8x4 in its place came up locked).
+int PhysLabOnSite(uintptr_t site, uintptr_t m);   // standalone.cpp: is it in the site's machine list
+static void Forget(uintptr_t site) {
+    for (int i = 0; i < s_nmem;) {
+        char now[64];
+        if (PhysLabOnSite(site, s_mem[i].m) && ml->MachineName(s_mem[i].m, now, sizeof now) && !strcmp(now, s_mem[i].name)) i++;
+        else s_mem[i] = s_mem[--s_nmem];
+    }
+}
 static int Recall(uintptr_t m) {
     for (int i = 0; i < s_nmem; i++)
         if (s_mem[i].m == m) return s_mem[i].on;
     return 0;
 }
-static void Remember(uintptr_t m, int on) {
+static void Remember(uintptr_t m, int on, const char* name) {
     for (int i = 0; i < s_nmem; i++)
         if (s_mem[i].m == m) {
             s_mem[i].on = on;
@@ -454,77 +413,195 @@ static void Remember(uintptr_t m, int on) {
     int i = s_nmem < 32 ? s_nmem++ : (int)(GetTickCount64() % 32);
     s_mem[i].m = m;
     s_mem[i].on = on;
+    snprintf(s_mem[i].name, sizeof s_mem[i].name, "%s", name);
 }
 
-static int FindDrive(uintptr_t m, const ItemSpec* sp, int* where) {
-    for (int i = 0; i < sp->npair; i++) {
-        uintptr_t a = FindSlip(m, sp->ratio[i], sp->slip[i], LOCKED_SLIP, where);
-        if (a) {
-            s_addr = a;
-            s_ratio = sp->ratio[i];
-            s_slip = sp->slip[i];
-            return 1;
+// What the game's step (PhysLabWheels) and the tick (DiffTick) share, under s_lock_lock.
+static SRWLOCK s_lock_lock = SRWLOCK_INIT;
+static uintptr_t s_lock_m;           // the machine whose wheels are joined (0: none)
+static int s_lock_want;              // its switch
+static Lock s_lock;
+static int s_lock_n = -1;            // how many driven wheels it was given in the last step (-1: no step yet)
+static int s_lock_fault;
+static struct { float base, wrote; } s_lock_t[LOCK_MAXW];    // each wheel's torque before and after us, last step
+
+static void LockMachine(uintptr_t m, int want) {
+    AcquireSRWLockExclusive(&s_lock_lock);
+    if (m != s_lock_m) {
+        memset(&s_lock, 0, sizeof s_lock);
+        memset(s_lock_t, 0, sizeof s_lock_t);
+        s_lock_n = -1;
+    }
+    s_lock_m = m;
+    s_lock_want = want;
+    ReleaseSRWLockExclusive(&s_lock_lock);
+}
+
+static float* FloatsAt(uintptr_t m, int off) { return *(float**)(m + off); }
+
+// The driven wheels of m into w, their records into recs; how many (0: none to join, or not wheels as this build keeps
+// them). s_lock.ran is what LockSettle took out of their spin since the game last worked out their slip.
+static int DrivenWheels(uintptr_t m, LockWheel* w, unsigned char** recs) {
+    uintptr_t first = 0;
+    int all = ReadList(m, KNOWN_OFF, &first), n = 0, shaft = -1, fixed = 0;
+    const float *radii = FloatsAt(m, RADII_OFF), *slip = FloatsAt(m, SLIPV_OFF);
+    for (int i = 0; i < all && radii && slip; i++) {
+        unsigned char* r = (unsigned char*)first + i * STRIDE;
+        int track = *(int*)(r + 0x98), on = *(int*)(r + 0xA0);
+        if (track >= 0 || on < 0 || n >= LOCK_MAXW) continue;
+        if (shaft < 0) shaft = on;
+        if (on != shaft) continue;
+        LockWheel* k = &w[n];
+        k->steered = F(r, 0x90) > 0;
+        k->inertia = F(r, 0x88);
+        k->radius = radii[i];
+        k->load = fmaxf(0, F(r, 0xCC));
+        k->spin = F(r, 0xB8);
+        k->torque = F(r, 0xAC);
+        k->ground = (k->spin + s_lock.ran[n]) * k->radius - slip[i];
+        if (!(k->inertia > 0 && k->inertia < 1e7f && k->radius > 0.05f && k->radius < 5 && fabsf(k->spin) < 1000 &&
+              fabsf(k->torque) < 1e8f && fabsf(k->ground) < 500 && k->load < 1e8f)) return 0;
+        fixed += !k->steered;
+        recs[n++] = r;
+    }
+    return fixed >= 2 ? n : 0;
+}
+
+static int Joined(void) { return s_lock.state == LOCK_IN || s_lock.state == LOCK_WOUND; }
+
+// Before the game moves the wheels.
+static void JoinWheels(uintptr_t m) {
+    LockWheel w[LOCK_MAXW];
+    unsigned char* r[LOCK_MAXW];
+    int n = s_lock_n = DrivenWheels(m, w, r), same = 1;
+    if (!n) return;
+    for (int k = 0; k < n; k++) same &= w[k].torque == s_lock_t[k].wrote;
+    if (same)                            // the drive did not set them again: ours are still in them
+        for (int k = 0; k < n; k++) w[k].torque = s_lock_t[k].base;
+    for (int k = 0; k < n; k++) s_lock_t[k].base = w[k].torque;
+    LockStep(&s_lock, s_lock_want, w, n, 1.0f / 60);
+    for (int k = 0; k < n; k++) {
+        s_lock_t[k].wrote = w[k].torque;
+        if (!Joined()) {
+            if (same) *(float*)(r[k] + 0xAC) = w[k].torque;
+            continue;
+        }
+        if (!isfinite(w[k].spin) || !isfinite(w[k].torque)) continue;
+        *(float*)(r[k] + 0xAC) = w[k].torque;
+        *(float*)(r[k] + 0xB8) = w[k].spin;
+    }
+}
+
+// After it has: the wheels end the step as they turn, together.
+static void SettleWheels(uintptr_t m) {
+    LockWheel w[LOCK_MAXW];
+    unsigned char* r[LOCK_MAXW];
+    if (!Joined()) return;
+    int n = DrivenWheels(m, w, r);
+    if (!n || n != s_lock_n) return;
+    LockSettle(&s_lock, w, n);
+    for (int k = 0; k < n; k++)
+        if (isfinite(w[k].spin)) *(float*)(r[k] + 0xB8) = w[k].spin;
+}
+
+// From standalone.cpp, around the game's step of a machine's wheels (once a physics step, every machine of a mod):
+// after = 0 before it, 1 after it.
+void PhysLabWheels(uintptr_t m, int after) {
+    if (!m || m != s_lock_m) return;     // a stale read costs one step at most
+    AcquireSRWLockExclusive(&s_lock_lock);
+    if (m == s_lock_m && !s_lock_fault) {
+        __try {
+            if (after) SettleWheels(m);
+            else JoinWheels(m);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            s_lock_fault = 1;
         }
     }
-    s_addr = 0;
-    return 0;
+    ReleaseSRWLockExclusive(&s_lock_lock);
 }
 
-// the drive's limited_slip to the state's; 1 if it holds it
-static int PutSlip(const char* name) {
-    float v = s_on ? LOCKED_SLIP : s_slip, was = 0;
-    SafeCopy(&was, s_addr, sizeof was);
-    if (!Near(was, v) && !SafeWrite(s_addr, &v, sizeof v)) return 0;
-    if (!Near(was, v)) ml->Log(MOD, "%s: limited_slip %.3g -> %.3g (diff lock %s)", name, was, v, s_on ? "on" : "off");
-    char st[160];
-    snprintf(st, sizeof st, "Diff lock %s: limited_slip %.2f", s_on ? "ON" : "off", v);
-    SetState(st);
-    return 1;
+static const char* WaitText(int why) {
+    return why == WAIT_SPEED ? "slow down, it goes in at 40 km/h or less"
+         : why == WAIT_SPIN  ? "wheels spinning, let them stop"
+         : why == WAIT_LOAD  ? "ease off the throttle"
+                             : "going in";
 }
 
 static void DiffTick(uintptr_t m, int off, const char* name) {
+    static int state, why, told, dead;
+    static ULONGLONG since;
+    ULONGLONG now = GetTickCount64();
     if (m != s_m) {
         s_m = m;
         s_spec = 0;
-        s_addr = 0;
         s_on = 0;
+        state = LOCK_OUT;
+        why = told = dead = 0;
+        since = now;
         SetState("");
-        const ItemSpec* sp = m && off >= 0 && name && name[0] ? ItemFor(name) : 0;
+        const ItemSpec* sp = m && off == KNOWN_OFF && name && name[0] ? ItemFor(name) : 0;
         PhysLabItemKey(sp && sp->has ? sp->key : "");
-        if (sp && sp->has) {
-            int where = -1;
-            if (FindDrive(m, sp, &where)) {
-                s_spec = sp;
-                s_on = Recall(m);
-                PutSlip(name);
-                ml->Log(MOD, "%s: diff lock ready (limited_slip through machine +0x%X), %s", name, where,
-                        s_on ? "on, as it was left" : "off");
-            } else {
-                ml->Log(MOD, "%s: its item has a diff_lock toggle, but no drive table with differential_ratio %.3g and "
-                        "limited_slip %.3g was found through the machine", name, sp->ratio[0], sp->slip[0]);
-                SetState("Diff lock: this build's drive table not found (physics_lab.log)");
-            }
+        if (sp && sp->has && !PhysLabWheelsHooked) {
+            ml->Log(MOD, "%s: no diff lock, the game's step of the wheels could not be joined (see the start of this log)", name);
+            SetState("Diff lock: not available (physics_lab.log)");
+        } else if (sp && sp->has) {
+            s_spec = sp;
+            s_on = Recall(m);
+            SetState("Diff lock off");
+            ml->Log(MOD, "%s: diff lock ready, switch %s", name, s_on ? "on, as it was left" : "off");
         }
+        LockMachine(s_spec ? m : 0, s_on);
         ml->KeyPressed(MOD, "diff lock");    // a press from before getting in is not this machine's
         return;
     }
-    if (!ml->KeyPressed(MOD, "diff lock") || !s_spec) return;
-    if (!PairAt(s_addr - 4, 0, s_ratio, s_slip, LOCKED_SLIP)) {   // the table moved: look again
-        int where = -1;
-        if (!FindDrive(m, s_spec, &where)) {
-            ml->Log(MOD, "%s: the drive table is gone", name);
-            Toast("Diff lock: the drive table is gone");
-            SetState("Diff lock: the drive table is gone");
-            s_spec = 0;
-            return;
-        }
+    if (!s_spec) return;
+    if (ml->KeyPressed(MOD, "diff lock")) {
+        s_on = !s_on;
+        Remember(m, s_on, name);
+        LockMachine(m, s_on);
+        ml->Log(MOD, "%s: diff lock switched %s", name, s_on ? "on" : "off");
+        since = now;
+        told = 0;
     }
-    s_on = !s_on;
-    Remember(m, s_on);
-    if (PutSlip(name))
-        Toast(s_on ? "DIFF LOCK ON" : "Diff lock off");
-    else
-        Toast("Diff lock: the drive table could not be written");
+    AcquireSRWLockShared(&s_lock_lock);
+    int st = s_lock.state, wy = s_lock.why, fast = s_lock.fast, n = s_lock_n, fault = s_lock_fault;
+    ReleaseSRWLockShared(&s_lock_lock);
+    if (fault || n == 0) {
+        if (!dead) {
+            dead = 1;
+            ml->Log(MOD, "%s: no diff lock: %s", name, fault ? "a fault while joining the wheels, off until the game restarts"
+                                                             : "its driven wheels were not found");
+            SetState("Diff lock: not available (physics_lab.log)");
+        }
+        return;
+    }
+    if (st != state || wy != why) {
+        if (st != state) {
+            if (st == LOCK_IN) {
+                ml->Log(MOD, "%s: diff lock in, %d driven wheels joined", name, n);
+                Toast("DIFF LOCK ON");
+            } else if (state == LOCK_IN || state == LOCK_WOUND) {
+                if (st == LOCK_OUT) Toast("Diff lock off");
+                if (st == LOCK_WAIT) Toast("Diff lock out: over 40 km/h");
+                if (st != LOCK_WOUND) ml->Log(MOD, "%s: diff lock out%s", name, st == LOCK_WAIT ? " (over 40 km/h)" : "");
+            }
+            told = st == LOCK_WAIT && (state == LOCK_IN || state == LOCK_WOUND);
+        }
+        state = st;
+        why = wy;
+        since = now;
+        char t[160];
+        if (st == LOCK_IN) snprintf(t, sizeof t, "Diff lock ON: %d driven wheels joined", n);
+        else if (st == LOCK_WOUND) snprintf(t, sizeof t, "Diff lock ON: %s", fast ? "over 40 km/h, coming out" : "wound up, roll straight and ease off to let it out");
+        else if (st == LOCK_WAIT) snprintf(t, sizeof t, "Diff lock waiting: %s", WaitText(wy));
+        else snprintf(t, sizeof t, "Diff lock off");
+        SetState(t);
+    }
+    if (!told && now - since > 500 && ((st == LOCK_WAIT && wy != WAIT_AIR) || (st == LOCK_WOUND && !s_on))) {
+        told = 1;                            // half a second on: say what it waits for, once
+        if (st == LOCK_WAIT) Toast("Diff lock waiting: %s", WaitText(wy));
+        else Toast("Diff lock wound up: roll straight, ease off");
+    }
 }
 
 // The start, from standalone.cpp.
